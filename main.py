@@ -331,14 +331,18 @@ class FluidCatToolPlugin(Star):
             port=22,
             user="Administrator",
             pwd="738864aa",
-            cmd=r'D:\develop\project_python\CVGameScript\remote_cli.bat -x -as'
+            cmd=r'D:\develop\project_python\CVGameScript\remote_cli.bat -x -as',
+            timeout=60
         )
         yield event.plain_result("任务开始执行" if ok else "任务执行失败")
-        try:
-            path = await download_image_by_url(f"http://{PC_IP}:{PC_PORT}/screen")
-            yield event.image_result(path)
-        except:
-            logger.warn(f"保卫向日葵任务 获取屏幕截图失败")
+
+        for _ in range(10):
+            try:
+                path = await download_image_by_url(f"http://{PC_IP}:{PC_PORT}/screen")
+                yield event.image_result(path)
+            except:
+                logger.warn(f"保卫向日葵任务 获取屏幕截图失败")
+            await asyncio.sleep(30)
 
 
     async def ssh_start_stream(self, host: str, port: int, user: str, pwd: str, cmd: str, timeout=2.0) -> bool:
