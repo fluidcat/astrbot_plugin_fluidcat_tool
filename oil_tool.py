@@ -4,7 +4,7 @@ import ssl
 from datetime import datetime
 
 import aiohttp
-from astrbot.core import AstrBotConfig
+from astrbot.api import AstrBotConfig
 from astrbot import logger
 from astrbot.core.agent.message import Message
 from astrbot.core.star import Context

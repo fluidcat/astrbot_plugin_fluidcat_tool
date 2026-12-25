@@ -1,7 +1,7 @@
 from datetime import datetime
 
 import aiohttp
-from astrbot.core import AstrBotConfig
+from astrbot.api import AstrBotConfig
 from astrbot.core.star import Context
 
 
