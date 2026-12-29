@@ -1,28 +1,24 @@
-import asyncio
 import json
 import os
 import platform
 import socket
 import subprocess
-import time
 from pathlib import Path
 import shutil
 import traceback
 import uuid
 
 import aiohttp
-import asyncssh
-import wakeonlan
-from ping3 import ping
 
 from astrbot.api import AstrBotConfig
 from astrbot.api.event import filter, AstrMessageEvent
 from astrbot.api.star import Context, Star, register
 from astrbot.core import logger
-from astrbot.core.message.components import Music, Plain, Record
+from astrbot.core.message.components import Image, Music, Plain, Record
+from astrbot.core.message.message_event_result import MessageChain
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
-from astrbot.core.utils.io import download_image_by_url
 from astrbot.core.utils.tencent_record_helper import tencent_silk_to_wav
+from .bwxrk import BwxrkService, BwxrkStepError, StepMsg
 from .oil_tool import OilTool
 from .stt import STT
 from .tts import TTS
@@ -46,6 +42,7 @@ class FluidCatToolPlugin(Star):
         self.oil_tool = OilTool(context, config, self)
         self.stt = STT(context, config, self)
         self.tts = TTS(context, config, self)
+        self.bwxrk = BwxrkService()
         self.enable_tts = config.get("enable_tts", False)
         self.enable_stt = config.get("enable_stt", False)
         super().__init__(context)
@@ -301,108 +298,97 @@ class FluidCatToolPlugin(Star):
         # 完成消息处理流程后清理临时文件
         self.temp_file_clean(event)
 
-    @filter.llm_tool(name="bwxrk_task", description="保卫向日葵任务")
-    @filter.command("保卫向日葵任务")
-    async def bwxrk_task(self, event: AstrMessageEvent):
-        """保卫向日葵任务
+    # ------------------------------------------------------------------
+    # 保卫向日葵：指令组
+    # ------------------------------------------------------------------
+    @filter.command_group("保卫向日葵任务", alias={"bwxrk"})
+    def bwxrk_group(self):
+        """远程操作 Windows 游戏机：全流程 / 截图。"""
+
+    @bwxrk_group.command("开始", alias={"run"})
+    async def bwxrk_full(
+        self, event: AstrMessageEvent, count: int = 2, interval: int = 30
+    ):
+        """唤醒 → 解锁 → 启动 → 截图。用法：保卫向日葵任务 全流程 [张数] [间隔秒]"""
+        try:
+            async for msg in self.bwxrk.run(count, interval):
+                yield self._bwxrk_render(event, msg)
+        except BwxrkStepError as e:
+            yield event.plain_result(f"任务中止：{e}")
+
+    @bwxrk_group.command("截图", alias={"cap"})
+    async def bwxrk_screen(
+        self, event: AstrMessageEvent, count: int = 2, interval: int = 30
+    ):
+        """只截取目标机屏幕。用法：保卫向日葵任务 截图 [张数] [间隔秒]"""
+        try:
+            async for msg in self.bwxrk.capture(count, interval):
+                yield self._bwxrk_render(event, msg)
+        except BwxrkStepError as e:
+            yield event.plain_result(f"截图失败：{e}")
+
+    @staticmethod
+    def _bwxrk_render(event: AstrMessageEvent, msg: StepMsg):
+        """把步骤产出转成命令可以 yield 的消息结果。"""
+        if msg.image:
+            return event.image_result(msg.image)
+        return event.plain_result(msg.text or "")
+
+    # ------------------------------------------------------------------
+    # 保卫向日葵：llm_tool（全流程 / 单步骤）
+    # ------------------------------------------------------------------
+    @filter.llm_tool(name="bwxrk_task")
+    async def bwxrk_task(
+        self,
+        event: AstrMessageEvent,
+        action: str = "run",
+        count: int = 2,
+        interval: int = 30,
+    ) -> str:
+        """远程操作保卫向日葵所在的 Windows 游戏机，可跑全流程或单个步骤。
+
+        Args:
+            action(string): 动作，可选 run（全流程）/ wake（唤醒）/ unlock（解锁）/ start（启动游戏）/ screen（截图）
+            count(number): 截图张数，1-10，默认 2，action 为 run 或 screen 时生效
+            interval(number): 截图间隔秒数，1-60，默认 30
         """
-        PC_IP = "192.168.3.7"
-        PC_PORT = 2085
-        PC_MAC = "70:4D:7B:B2:AE:F7"
-        if not ping(PC_IP, timeout=2):
-            yield event.plain_result("正在尝试唤醒Windows电脑")
-            wakeonlan.wake(PC_MAC, host="192.168.3.255")
-            wakeonlan.wake(PC_MAC, host=PC_IP)
-            wakeonlan.wake(PC_MAC)
-            ok = self.wait_ping_online(PC_IP, max_wait=60, interval=2)
-            if ok:
-                yield event.plain_result("Windows电脑已上线")
-            else:
-                yield event.plain_result("Windows电脑唤醒失败，任务结束")
-                return
-        yield event.plain_result("正在进入Windows电脑桌面")
-        unlock, msg = await self.unlock(PC_IP, PC_PORT)
-        if not unlock:
-            yield event.plain_result(f"Windows：{msg}")
-            return
+        key = (action or "run").strip().lower()
+        key = {
+            "全流程": "run",
+            "唤醒": "wake",
+            "解锁": "unlock",
+            "启动": "start",
+            "截图": "screen",
+        }.get(key, key)
 
-        ok = await self.ssh_start_stream(
-            host=PC_IP,
-            port=22,
-            user="Administrator",
-            pwd="738864aa",
-            cmd=r'D:\develop\project_python\CVGameScript\remote_cli.bat -x -as',
-            timeout=60
-        )
-        yield event.plain_result("任务开始执行" if ok else "任务执行失败")
+        if key == "run":
+            steps = self.bwxrk.run(count, interval)
+        elif key == "wake":
+            steps = self.bwxrk.wake()
+        elif key == "unlock":
+            steps = self.bwxrk.unlock()
+        elif key == "start":
+            steps = self.bwxrk.start_game()
+        elif key == "screen":
+            steps = self.bwxrk.capture(count, interval)
+        else:
+            return f"未知动作：{action}，可选 run/wake/unlock/start/screen"
 
-        for _ in range(10):
-            try:
-                path = await download_image_by_url(f"http://{PC_IP}:{PC_PORT}/screen")
-                yield event.image_result(path)
-            except:
-                logger.warn(f"保卫向日葵任务 获取屏幕截图失败")
-            await asyncio.sleep(30)
+        # 工具回调里的 yield 会被框架吞掉（只保留最后一个值），
+        # 所以这里把文本状态累积成结果、截图用 event.send 主动发出。
+        status: list[str] = []
+        shots = 0
+        try:
+            async for msg in steps:
+                if msg.text:
+                    status.append(msg.text)
+                if msg.image:
+                    shots += 1
+                    await event.send(MessageChain([Image.fromFileSystem(msg.image)]))
+        except BwxrkStepError as e:
+            status.append(str(e))
 
-
-    async def ssh_start_stream(self, host: str, port: int, user: str, pwd: str, cmd: str, timeout=2.0) -> bool:
-        async with asyncssh.connect(
-                host,
-                port=port,
-                username=user,
-                password=pwd,
-                known_hosts=None
-        ) as conn:
-            proc = await conn.create_process(cmd, encoding=None)
-            try:
-                await asyncio.wait_for(proc.stdout.read(1024), timeout=timeout)
-                return True
-            except asyncio.TimeoutError:
-                return True
-            except Exception:
-                return False
-
-    def wait_ping_online(self, ip, max_wait=60, interval=2):
-        deadline = time.monotonic() + max_wait
-        while time.monotonic() < deadline:
-            if ping(ip, timeout=2):
-                return True
-            time.sleep(interval)
-        return False
-
-    async def unlock(self, host="127.0.0.1", port=2085, timeout=60.0, interval=1.0):
-        base = f"http://{host}:{port}"
-        req_timeout = aiohttp.ClientTimeout(total=5)
-
-        async with aiohttp.ClientSession(trust_env=False) as ses:
-            try:
-                async with ses.post(f"{base}/unlock", timeout=req_timeout) as resp:
-                    data = await resp.json()
-            except aiohttp.ClientError as e:
-                return False, "网络请求失败"
-
-            if data.get("code") not in ("ok", "already_unlocked"):
-                return False, data.get('message', '')
-            if not data.get("locked"):
-                return True, "已解锁"
-
-            deadline = asyncio.get_event_loop().time() + timeout
-            cnt = 0
-            while asyncio.get_event_loop().time() < deadline:
-                cnt += 1
-                try:
-                    async with ses.get(f"{base}/state", timeout=req_timeout) as r:
-                        state = await r.json()
-                except aiohttp.ClientError:
-                    await asyncio.sleep(interval)
-                    continue
-                if not state.get("locked"):
-                    return True, f"已解锁（轮询 {cnt} 次）"
-                await asyncio.sleep(interval)
-
-            try:
-                async with ses.get(f"{base}/state", timeout=req_timeout) as r:
-                    final = await r.json()
-            except aiohttp.ClientError:
-                final = "无法获取状态"
-            return False, f"{timeout:.0f}s 超时，最终状态: {final}"
+        summary = "；".join(status[-6:]) or "完成"
+        if shots:
+            return f"{summary}，已发送 {shots} 张截图"
+        return summary
